@@ -58,11 +58,26 @@ from aiter.ops.flydsl.kernels.gemm_a8w8_int8_4wave import (
     _global_ptr,
     _mfma_drain,
 )
+from aiter.ops.flydsl.kernels.communication_ops_utils import spin_until_ge_i32_system
 from aiter.ops.flydsl.kernels.gemm_hooks import GemmHooks
 from aiter.ops.flydsl.kernels.kernels_common import (
     ceildiv,
     set_slp_vectorize_once_used,
 )
+
+
+@flyc.jit
+def _wait_a_slice(t, k1, w, me, flags, target, block, block0):
+    """Consumer GEMM: at the first K tile of slice ``c = t // k1``, wait until the slice has
+    landed, i.e. the Int32 flag at ``flags + 4 c`` reaches ``target``, unless the slice is
+    this rank's own (``c % w == me``). Every lane polls, as the tile's loads that follow are
+    every lane's. Only a workgroup's first block waits: it has seen every slice land before
+    its later blocks."""
+    if block == block0:
+        if t % fx.Int32(k1) == fx.Int32(0):
+            c = t // fx.Int32(k1)
+            if c % fx.Int32(w) != fx.Int32(me):
+                spin_until_ge_i32_system(flags + fx.Int64(c) * fx.Int64(4), fx.Int32(target), acquire=True)
 
 
 def host_weight_order(n):
@@ -96,6 +111,9 @@ def compile_a6w6_host_4w(
     eps: float = 1e-6,
     hooks: GemmHooks | None = None,
     col_amax_offset: int | None = None,
+    a_tile_strides: tuple[int, int] | None = None,
+    a_slice_tiles: int = 1,
+    k_wait: int = 0,
 ):
     """``K`` is the padded contraction dimension, a positive multiple of 128.
 
@@ -107,7 +125,22 @@ def compile_a6w6_host_4w(
     with a tile counter per role. ``col_amax_offset`` makes the last role also write FP32
     per-column maxima of its stored output to ``aux`` plus that many bytes,
     ``[M / 128, role_cols]``.
+
+    ``a_tile_strides`` = (row block stride, K tile stride), in tiles, addresses A and its
+    scales: tile (m, t) at ``m * row_stride + t * k_stride`` (default ``(K / 128 + PADK, 1)``,
+    the packed layout). With ``(K1 + PADK, M_BLOCKS * (K1 + PADK))`` A is K slices of K1 tiles
+    each packed on its own (as ``quant_mxfp6_gemm`` packs a [M, 128 * K1] block), one after
+    another, and ``a_slice_tiles`` = K1: tile (m, t) at ``m * row_stride + (t // K1) *
+    k_stride + t % K1``. A slice can arrive from elsewhere as one contiguous copy.
+
+    ``k_wait`` = W > 0 makes the GEMM a consumer of its A (one projection, persistent):
+    before it loads the first K tile of slice c (K tile c * K1), every wave of a workgroup's
+    first block waits until the Int32 flag at ``flags + 4 c`` is at least ``target``, unless
+    ``c % W == me`` (this rank's own slice, written on its stream before the launch). The flags are system-scope words a producer (an SDMA engine) sets,
+    monotonic across calls. Launch with ``launch(..., flags, target, me, c_m, c_n, stream)``.
     """
+    if k_wait and (roles > 1 or num_cu <= 0):
+        raise ValueError("k_wait needs one projection on a persistent grid")
     assert K % BLOCK_K == 0 and K >= BLOCK_K
     if prep is not None:
         if not isinstance(prep, PrepSpec):
@@ -137,6 +170,23 @@ def compile_a6w6_host_4w(
     sched = Schedule(mblk_n, bar)
     K_TILES = K // BLOCK_K
     NK_PAD = K_TILES + PADK
+    A_T_TILES = 1 if a_tile_strides is None else a_tile_strides[1]  # A tiles from one K slice to the next
+    K1 = a_slice_tiles
+    if K % (BLOCK_K * K1):
+        raise ValueError(f"K {K} is not a whole number of {K1}-tile slices")
+
+    def a_offset(unit):
+        """Byte offset of K tile t of A (and of its scales, with the scale tile's bytes)."""
+        if K1 == 1:
+            return A_T_TILES * unit
+
+        def offset(t):
+            if isinstance(t, int):
+                return ((t // K1) * A_T_TILES + t % K1) * unit
+            t = fx.Int32(t)
+            return ((t // fx.Int32(K1)) * fx.Int32(A_T_TILES) + t % fx.Int32(K1)) * fx.Int32(unit)
+
+        return offset
     LOADING = K_TILES - STAGES
     TRIPS = max(0, (LOADING - 1) // STAGES)
     STATIC_FROM = 1 + TRIPS * STAGES
@@ -153,6 +203,9 @@ def compile_a6w6_host_4w(
         + ("_amax" if amax and prep is None else "")
         + (f"_roles{roles}x{role_cols}" if roles > 1 else "")
         + (f"_hook{hooks.key}" if hooks else "")
+        + (f"_as{a_tile_strides[0]}x{a_tile_strides[1]}" if a_tile_strides else "")
+        + (f"_k1{K1}" if K1 > 1 else "")
+        + (f"_kw{k_wait}f" if k_wait else "")
         + ("_fb" if FIRST_BLOCK else "")
         + ("_th" if tile_hook is not None else "")
         + (f"_cmax{col_amax_offset}" if col_amax_offset is not None else "")
@@ -215,6 +268,11 @@ def compile_a6w6_host_4w(
             fp32_acc=True,
         )
 
+        def wait_slice(t, block, block0):
+            """k_wait: block until K tile t's A slice has landed (h3 = me, h4 = flags, h5 =
+            target); in the workgroup's first block only."""
+            _wait_a_slice(fx.Int32(t), K1, k_wait, h3, h4, h5, block, block0)
+
         def block_coords(block, role):
             if const_expr(roles > 1):
                 m, n = _xcd_swizzle_any(
@@ -276,13 +334,23 @@ def compile_a6w6_host_4w(
             for block, bstate in range(block0, block_end, grid, init=[fx.Int32(0)]):
                 block = fx.Int32(block)
                 block_m, block_n = block_coords(block, role)
-                a_row = fx.Int32(block_m) * NK_PAD
+                if const_expr(a_tile_strides is not None):
+                    a_row = fx.Int32(block_m) * a_tile_strides[0]
+                else:
+                    a_row = fx.Int32(block_m) * NK_PAD
                 b_row = fx.Int32(block_n) * NK_PAD
                 # The host's SGPR pressure (hook arguments, epilogue buffers) makes LLVM
                 # spill SGPRs, so the asm loads take the hazard wait states.
                 g2s = (
                     G2SOperand(
-                        A, wave_id, stage_ptrs, 0, a_row * TILE_BYTES, lane_id, True
+                        A,
+                        wave_id,
+                        stage_ptrs,
+                        0,
+                        a_row * TILE_BYTES,
+                        lane_id,
+                        True,
+                        t_bytes=a_offset(TILE_BYTES),
                     ),
                     G2SOperand(
                         B,
@@ -295,17 +363,29 @@ def compile_a6w6_host_4w(
                     ),
                 )
                 g2s_scales = G2SScales(
-                    A_scale, B_scale, wave_id, stage_ptrs, a_row, b_row, lane_id, True
+                    A_scale,
+                    B_scale,
+                    wave_id,
+                    stage_ptrs,
+                    a_row,
+                    b_row,
+                    lane_id,
+                    True,
+                    t_bytes=(a_offset(SCALE_TILE_BYTES), SCALE_TILE_BYTES),
                 )
                 row_base = fx.Int32(block_m) * BLOCK_M + wave_m * WAVE_ROWS
                 col_base = fx.Int32(block_n) * BLOCK_N + wave_n * WAVE_ROWS
 
-                def tile_vmem(t, stage, g2s=g2s, g2s_scales=g2s_scales):
-                    return (
+                def tile_vmem(t, stage, g2s=g2s, g2s_scales=g2s_scales, block=block, block0=block0):
+                    ops = (
                         g2s[0].ops(t, stage)
                         + g2s[1].ops(t, stage)
                         + g2s_scales.ops(t, stage)
                     )
+                    if const_expr(k_wait > 0):
+                        # Consumer: K tile t's A slice must have landed before its loads.
+                        ops = [lambda t=t: wait_slice(t, block, block0)] + ops
+                    return ops
 
                 def k_tile(
                     accs,
@@ -541,5 +621,48 @@ def compile_a6w6_host_4w(
             value_attrs=value_attrs,
         ).launch(grid=(num_cu, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
 
+    @flyc.jit
+    def launch_gemm_consumer(
+        A: fx.Tensor,
+        B: fx.Tensor,
+        C: fx.Tensor,
+        A_scale: fx.Tensor,
+        B_scale: fx.Tensor,
+        Columns: fx.Tensor,
+        Cos: fx.Tensor,
+        Sin: fx.Tensor,
+        Partials: fx.Tensor,
+        flags: fx.Int64,
+        target: fx.Int64,
+        me: fx.Int64,
+        c_m: fx.Int32,
+        c_n: fx.Int32,
+        stream: fx.Stream,
+    ):
+        zero = fx.Int64(0)
+        kernel_gemm(
+            A,
+            B,
+            C,
+            A_scale,
+            B_scale,
+            Columns,
+            Cos,
+            Sin,
+            Partials,
+            c_m,
+            c_n,
+            zero,
+            zero,
+            zero,
+            zero,
+            me,
+            flags,
+            target,
+            value_attrs=value_attrs,
+        ).launch(grid=(num_cu, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
+
+    if k_wait > 0:
+        return set_slp_vectorize_once_used(launch_gemm_consumer, False)
     launcher = launch_gemm_roles if roles > 1 else launch_gemm
     return set_slp_vectorize_once_used(launcher, False)
