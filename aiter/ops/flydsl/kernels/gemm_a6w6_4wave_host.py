@@ -138,6 +138,7 @@ def compile_a6w6_host_4w(
     residual_gate: bool = False,
     k_wait_all: bool = False,
     prefetch_next: bool = False,
+    gate_ones: bool = False,
 ):
     """``K`` is the padded contraction dimension, a positive multiple of 128.
 
@@ -266,6 +267,7 @@ def compile_a6w6_host_4w(
         + ("_noc" if not out_c else "")
         + ("" if load_nops else "_nn")
         + ("_resgate" if residual_gate else "")
+        + ("_g1" if gate_ones else "")
         + ("_kwall" if k_wait_all else "")
         + ("_pf" if prefetch_next else "")
         + (f"_kw{k_wait}f" if k_wait else "")
@@ -333,6 +335,7 @@ def compile_a6w6_host_4w(
             a_out=StoreAMxfp6(h0, h1, c_m, c_n, lane_id) if out_a else None,
             c_out=out_c,
             residual=h2 if residual_gate else None,
+            gate=h1 if residual_gate and not gate_ones else None,
         )
 
         def wait_slice(t, block, block0):
@@ -818,6 +821,7 @@ def compile_a6w6_host_4w(
         Sin: fx.Tensor,
         Partials: fx.Tensor,
         residual: fx.Int64,
+        gate: fx.Int64,
         c_m: fx.Int32,
         c_n: fx.Int32,
         stream: fx.Stream,
@@ -826,7 +830,7 @@ def compile_a6w6_host_4w(
         grid_x = num_cu if persistent else ceildiv(c_m, BLOCK_M) * (c_n // BLOCK_N)
         kernel_gemm(
             A, B, C, A_scale, B_scale, Columns, Cos, Sin, Partials, c_m, c_n,
-            zero, zero, zero, residual, zero, zero, zero,
+            zero, zero, gate, residual, zero, zero, zero,
             value_attrs=value_attrs,
         ).launch(grid=(grid_x, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
 
@@ -845,6 +849,7 @@ def compile_a6w6_host_4w(
         target: fx.Int64,
         me: fx.Int64,
         residual: fx.Int64,
+        gate: fx.Int64,
         c_m: fx.Int32,
         c_n: fx.Int32,
         stream: fx.Stream,
@@ -852,7 +857,7 @@ def compile_a6w6_host_4w(
         zero = fx.Int64(0)
         kernel_gemm(
             A, B, C, A_scale, B_scale, Columns, Cos, Sin, Partials, c_m, c_n,
-            zero, zero, zero, residual, me, flags, target,
+            zero, zero, gate, residual, me, flags, target,
             value_attrs=value_attrs,
         ).launch(grid=(num_cu, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
 

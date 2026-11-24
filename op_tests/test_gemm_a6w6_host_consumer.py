@@ -265,7 +265,8 @@ def test_residual_gate(shape, consumer):
         b_scale.view(-1), torch.cat([torch.ones(n, device="cuda"), bias.float()]), dummy, dummy, dummy, m, n, st,
     )
     want = (res.float() + plain.float() * gate).to(torch.bfloat16)
-    cols = torch.cat([torch.ones(n, device="cuda"), bias.float(), gate.float()])
+    cols = torch.cat([torch.ones(n, device="cuda"), bias.float()])
+    gate = gate.float().contiguous()
     c = res.clone()  # in place
     if consumer:
         k1 = 5
@@ -276,15 +277,25 @@ def test_residual_gate(shape, consumer):
         )
         flags = torch.full((k // (128 * k1),), 7, dtype=torch.int32, device="cuda")
         _run_compiled(kern, sa, b.view(-1), c.view(-1), sa_scale, b_scale.view(-1), cols, dummy, dummy, dummy,
-                      flags.data_ptr(), 7, 3, c.data_ptr(), m, n, st)
+                      flags.data_ptr(), 7, 3, c.data_ptr(), gate.data_ptr(), m, n, st)
     else:
         kern = compile_a6w6_host_4w(K=k, num_cu=cu, bias=True, residual_gate=True)
         _run_compiled(kern, a.view(-1), b.view(-1), c.view(-1), a_scale.view(-1), b_scale.view(-1), cols,
-                      dummy, dummy, dummy, c.data_ptr(), m, n, st)
+                      dummy, dummy, dummy, c.data_ptr(), gate.data_ptr(), m, n, st)
     torch.cuda.synchronize()
     ulps = (c.view(torch.int16).int() - want.view(torch.int16).int()).abs()
     assert int(ulps.max()) <= 1, f"off by up to {int(ulps.max())} BF16 ULPs"
     assert float((ulps > 0).float().mean()) < 1e-3, f"{float((ulps > 0).float().mean()):.2e} of the outputs differ"
+
+    if not consumer:
+        # gate_ones: C = bf16(res + y), no gate vector.
+        c1 = res.clone()
+        kern = compile_a6w6_host_4w(K=k, num_cu=cu, bias=True, residual_gate=True, gate_ones=True)
+        _run_compiled(kern, a.view(-1), b.view(-1), c1.view(-1), a_scale.view(-1), b_scale.view(-1), cols,
+                      dummy, dummy, dummy, c1.data_ptr(), 0, m, n, st)
+        torch.cuda.synchronize()
+        want1 = (res.float() + plain.float()).to(torch.bfloat16)
+        assert torch.equal(c1.view(torch.int16), want1.view(torch.int16)), "gate_ones residual differs"
 
 
 @pytest.mark.parametrize("shape", [(1000, 1024, 5120), (9472, 13824, 5120), (9472, 5120, 13824)])
@@ -302,7 +313,7 @@ def test_prefetch_next_matches(shape):
     x, b, b_scale = _operands(m, n, k, seed=3 * m + n)
     a, a_scale = aiter.quant_mxfp6_gemm(x)
     bias = torch.randn(n, device="cuda") * 0.1
-    gate = torch.randn(n, device="cuda") * 0.5
+    gate = (torch.randn(n, device="cuda") * 0.5).float().contiguous()
     res = (torch.randn(m, n, device="cuda") * 3).to(torch.bfloat16)
     dummy = torch.zeros(1, device="cuda")
     st = fx.Stream(torch.cuda.current_stream())
@@ -316,8 +327,7 @@ def test_prefetch_next_matches(shape):
         if kw.get("out_a"):
             extra = (pa.data_ptr(), ps.data_ptr())
         if kw.get("residual_gate"):
-            cols = torch.cat([cols, gate.float()])
-            extra = (res.data_ptr(),)
+            extra = (res.data_ptr(), gate.data_ptr())
         _run_compiled(
             compile_a6w6_host_4w(K=k, num_cu=cu, bias=True, **kw), a.view(-1), b.view(-1), out.view(-1),
             a_scale.view(-1), b_scale.view(-1), cols, dummy, dummy, dummy, *extra, m, n, st,
