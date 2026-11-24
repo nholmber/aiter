@@ -380,8 +380,17 @@ class StoreCInt8Rows(StoreC):
         amax_partials=None,
         planar_cols=0,
         fp32_acc=False,
+        gelu=False,
+        a_out=None,
+        c_out=True,
     ):
+        """``gelu``: tanh-approximate GELU after the bias. ``a_out`` (a
+        ``mxfp6_a_store.StoreAMxfp6``) also stores each output row, as stored in BF16, as
+        the next A6W6 GEMM's MXFP6 A; ``c_out=False`` skips the BF16 C store."""
         super().__init__(A_scale, B_scale, C, c_rows, c_cols, *args)
+        self.gelu = gelu
+        self.a_out = a_out
+        self.c_out = c_out
         self.has_bias = has_bias
         self.planar_cols = planar_cols
         self.fp32_acc = fp32_acc
@@ -655,7 +664,14 @@ class StoreCInt8Rows(StoreC):
                     )
                 elif const_expr(self.amax):
                     self._store_row_max(scaled, row, col_base)
+                if const_expr(self.gelu):
+                    from aiter.ops.flydsl.kernels.mxfp6_a_store import gelu_tanh
+
+                    scaled = Vec.from_elements(gelu_tanh([scaled[k] for k in range(8)]), fx.Float32)
                 scaled = scaled.to(fx.BFloat16)
+                if const_expr(self.a_out is not None):
+                    stored = scaled.to(fx.Float32)
+                    self.a_out.store_row([stored[k] for k in range(8)], row, col)
                 if const_expr(col_max is not None):
                     stored = scaled.to(fx.Float32)
                     row_valid = row < self.c_rows
@@ -676,7 +692,8 @@ class StoreCInt8Rows(StoreC):
                     )
                 else:
                     c_index = row * self.c_cols + col
-                self._store_bf16x8(scaled, col_valid.select(c_index, oob))
+                if const_expr(self.c_out):
+                    self._store_bf16x8(scaled, col_valid.select(c_index, oob))
         if const_expr(col_max is not None):
             # Lanes l, l + 16, l + 32 and l + 48 hold the same columns of different rows.
             for shift in (16, 32):

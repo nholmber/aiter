@@ -60,6 +60,7 @@ from aiter.ops.flydsl.kernels.gemm_a8w8_int8_4wave import (
 )
 from aiter.ops.flydsl.kernels.communication_ops_utils import spin_until_ge_i32_system
 from aiter.ops.flydsl.kernels.gemm_hooks import GemmHooks
+from aiter.ops.flydsl.kernels.mxfp6_a_store import StoreAMxfp6
 from aiter.ops.flydsl.kernels.kernels_common import (
     ceildiv,
     set_slp_vectorize_once_used,
@@ -114,6 +115,9 @@ def compile_a6w6_host_4w(
     a_tile_strides: tuple[int, int] | None = None,
     a_slice_tiles: int = 1,
     k_wait: int = 0,
+    out_a: bool = False,
+    gelu: bool = False,
+    out_c: bool = True,
 ):
     """``K`` is the padded contraction dimension, a positive multiple of 128.
 
@@ -138,7 +142,17 @@ def compile_a6w6_host_4w(
     first block waits until the Int32 flag at ``flags + 4 c`` is at least ``target``, unless
     ``c % W == me`` (this rank's own slice, written on its stream before the launch). The flags are system-scope words a producer (an SDMA engine) sets,
     monotonic across calls. Launch with ``launch(..., flags, target, me, c_m, c_n, stream)``.
+
+    ``out_a`` (one projection) also stores the output as the next A6W6 GEMM's MXFP6 A, bit
+    for bit ``quant_mxfp6_gemm`` of the BF16 output (``mxfp6_a_store``), at two zeroed
+    buffers sized as ``quant_mxfp6_gemm`` sizes them for ``[c_m, c_n]``: launch with
+    ``launch(..., [flags, target, me,] a_packed, a_scales, c_m, c_n, stream)``. ``gelu``
+    applies the tanh-approximate GELU after the bias; ``out_c=False`` skips the BF16 C.
     """
+    if (out_a or gelu or not out_c) and (roles > 1 or prep is not None):
+        raise ValueError("out_a, gelu and out_c are for one plain projection")
+    if not out_c and not out_a:
+        raise ValueError("out_c=False needs out_a")
     if k_wait and (roles > 1 or num_cu <= 0):
         raise ValueError("k_wait needs one projection on a persistent grid")
     assert K % BLOCK_K == 0 and K >= BLOCK_K
@@ -205,6 +219,9 @@ def compile_a6w6_host_4w(
         + (f"_hook{hooks.key}" if hooks else "")
         + (f"_as{a_tile_strides[0]}x{a_tile_strides[1]}" if a_tile_strides else "")
         + (f"_k1{K1}" if K1 > 1 else "")
+        + ("_outa" if out_a else "")
+        + ("_gelu" if gelu else "")
+        + ("_noc" if not out_c else "")
         + (f"_kw{k_wait}f" if k_wait else "")
         + ("_fb" if FIRST_BLOCK else "")
         + ("_th" if tile_hook is not None else "")
@@ -266,6 +283,9 @@ def compile_a6w6_host_4w(
             amax_partials=Partials if amax and prep is None else None,
             planar_cols=role_cols if roles > 1 else 0,
             fp32_acc=True,
+            gelu=gelu,
+            a_out=StoreAMxfp6(h0, h1, c_m, c_n, lane_id) if out_a else None,
+            c_out=out_c,
         )
 
         def wait_slice(t, block, block0):
@@ -662,7 +682,62 @@ def compile_a6w6_host_4w(
             value_attrs=value_attrs,
         ).launch(grid=(num_cu, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
 
+    @flyc.jit
+    def launch_gemm_out_a(
+        A: fx.Tensor,
+        B: fx.Tensor,
+        C: fx.Tensor,
+        A_scale: fx.Tensor,
+        B_scale: fx.Tensor,
+        Columns: fx.Tensor,
+        Cos: fx.Tensor,
+        Sin: fx.Tensor,
+        Partials: fx.Tensor,
+        a_packed: fx.Int64,
+        a_scales: fx.Int64,
+        c_m: fx.Int32,
+        c_n: fx.Int32,
+        stream: fx.Stream,
+    ):
+        zero = fx.Int64(0)
+        grid_x = num_cu if persistent else ceildiv(c_m, BLOCK_M) * (c_n // BLOCK_N)
+        kernel_gemm(
+            A, B, C, A_scale, B_scale, Columns, Cos, Sin, Partials, c_m, c_n,
+            zero, a_packed, a_scales, zero, zero, zero, zero,
+            value_attrs=value_attrs,
+        ).launch(grid=(grid_x, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
+
+    @flyc.jit
+    def launch_gemm_consumer_out_a(
+        A: fx.Tensor,
+        B: fx.Tensor,
+        C: fx.Tensor,
+        A_scale: fx.Tensor,
+        B_scale: fx.Tensor,
+        Columns: fx.Tensor,
+        Cos: fx.Tensor,
+        Sin: fx.Tensor,
+        Partials: fx.Tensor,
+        flags: fx.Int64,
+        target: fx.Int64,
+        me: fx.Int64,
+        a_packed: fx.Int64,
+        a_scales: fx.Int64,
+        c_m: fx.Int32,
+        c_n: fx.Int32,
+        stream: fx.Stream,
+    ):
+        zero = fx.Int64(0)
+        kernel_gemm(
+            A, B, C, A_scale, B_scale, Columns, Cos, Sin, Partials, c_m, c_n,
+            zero, a_packed, a_scales, zero, me, flags, target,
+            value_attrs=value_attrs,
+        ).launch(grid=(num_cu, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
+
     if k_wait > 0:
-        return set_slp_vectorize_once_used(launch_gemm_consumer, False)
+        launcher = launch_gemm_consumer_out_a if out_a else launch_gemm_consumer
+        return set_slp_vectorize_once_used(launcher, False)
+    if out_a:
+        return set_slp_vectorize_once_used(launch_gemm_out_a, False)
     launcher = launch_gemm_roles if roles > 1 else launch_gemm
     return set_slp_vectorize_once_used(launcher, False)
