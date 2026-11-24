@@ -36,12 +36,14 @@ GELU_C = 0.7978845608028654  # sqrt(2 / pi)
 
 
 def gelu_tanh(values):
-    """GELU, tanh approximation (Wan's FFN), on FP32 values."""
-    from aiter.ops.flydsl.kernels.act import tanh_batch
+    """GELU, tanh approximation (Wan's FFN), on FP32 values, as x * sigmoid(2u):
+    0.5 x (1 + tanh(u)) = x / (1 + exp(-2u)), u = sqrt(2 / pi) (x + 0.044715 x^3). One exp2
+    and one reciprocal per value (the sign-restored tanh takes more)."""
+    from aiter.ops.flydsl.kernels.act import sigmoid_batch
 
     inner = [x * (fx.Float32(GELU_C) + fx.Float32(GELU_C * 0.044715) * x * x) for x in values]
-    t = tanh_batch(inner)
-    return [fx.Float32(0.5) * x * (fx.Float32(1.0) + t[i]) for i, x in enumerate(values)]
+    s = sigmoid_batch(inner, alpha=2.0)
+    return [x * s[i] for i, x in enumerate(values)]
 
 
 class StoreAMxfp6:
@@ -51,6 +53,10 @@ class StoreAMxfp6:
     def __init__(self, packed, scales, c_rows, c_cols, lane_id):
         self.lane_id = lane_id
         self.qpos = lane_id % 4
+        # The quad stages of the Hadamard as one multiply-add each: peer + sign * x is x + peer in
+        # the lane that keeps the sum and peer - x in its partner (exact: sign is +-1).
+        self.sign1 = ((self.qpos % 2) == 1).select(fx.Float32(-1.0), fx.Float32(1.0))
+        self.sign2 = (self.qpos >= 2).select(fx.Float32(-1.0), fx.Float32(1.0))
         self.c_rows = c_rows
         self.nk_pad = c_cols // K_TILE + PADK
         tiles = (fx.Int64(c_rows) + (TILE_ROWS - 1)) // TILE_ROWS * fx.Int64(self.nk_pad)
@@ -75,14 +81,9 @@ class StoreAMxfp6:
                 out[i0] = x0 + x1
                 out[i0 + h] = x0 - x1
             v = out
-        odd1 = (self.qpos % 2) == 1
-        v = [odd1.select(_row_move(x, QUAD_SWAP_1) - x, x + _row_move(x, QUAD_SWAP_1)) for x in v]
-        upper = self.qpos >= 2
+        v = [_row_move(x, QUAD_SWAP_1) + self.sign1 * x for x in v]
         norm = fx.Float32(HADAMARD32_NORM)
-        return [
-            upper.select(_row_move(x, QUAD_SWAP_2) - x, x + _row_move(x, QUAD_SWAP_2)) * norm
-            for x in v
-        ]
+        return [(_row_move(x, QUAD_SWAP_2) + self.sign2 * x) * norm for x in v]
 
     def store_row(self, values, row, col):
         """``values``: this lane's 8 FP32 outputs (already rounded to BF16) of ``row`` at
