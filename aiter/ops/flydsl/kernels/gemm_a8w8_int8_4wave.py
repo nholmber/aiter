@@ -383,6 +383,7 @@ class StoreCInt8Rows(StoreC):
         gelu=False,
         a_out=None,
         c_out=True,
+        residual=None,
     ):
         """``gelu``: tanh-approximate GELU after the bias. ``a_out`` (a
         ``mxfp6_a_store.StoreAMxfp6``) also stores each output row, as stored in BF16, as
@@ -391,6 +392,18 @@ class StoreCInt8Rows(StoreC):
         self.gelu = gelu
         self.a_out = a_out
         self.c_out = c_out
+        # ``residual`` (Int64 address of BF16 [c_rows, c_cols]): C = bf16(res + gate * y), y
+        # the output as stored in BF16 and gate the FP32 column vector after the bias in
+        # Columns (fp32_acc only).
+        self.has_gate = residual is not None
+        self.res_view = None
+        if residual is not None:
+            from aiter.ops.flydsl.kernels.tensor_shim import ptr_buf_tensor
+
+            self.res_view = ptr_buf_tensor(
+                residual, fx.BFloat16, unit_elems=8, unit_stride=1,
+                num_records_bytes=fx.Int64(c_rows) * fx.Int64(c_cols) * 2,
+            )
         self.has_bias = has_bias
         self.planar_cols = planar_cols
         self.fp32_acc = fp32_acc
@@ -400,6 +413,7 @@ class StoreCInt8Rows(StoreC):
         # Indices of the first bias and norm-weight loads in scale_load_ops' result.
         self.bias_index = 0 if fp32_acc else WAVE_TILES + 2
         self.gamma_index = self.bias_index + (self.BIAS_LOADS if has_bias else 0)
+        self.gate_index = self.gamma_index
         self.eps = eps
         self.amax = self.prep or amax_partials is not None
         if self.amax and not self.prep:
@@ -424,7 +438,7 @@ class StoreCInt8Rows(StoreC):
         )
         sb_tensor = fx.rocdl.make_buffer_tensor(
             B_scale,
-            num_records_bytes=fx.Int64(c_cols) * 4 * (1 + has_bias + self.has_gamma),
+            num_records_bytes=fx.Int64(c_cols) * 4 * (1 + has_bias + self.has_gamma + (residual is not None)),
         )
         self.sa_rsrc = fx.rocdl.get_buffer_rsrc(fx.get_iter(sa_tensor))
         self.sb_rsrc = fx.rocdl.get_buffer_rsrc(fx.get_iter(sb_tensor))
@@ -481,7 +495,21 @@ class StoreCInt8Rows(StoreC):
         if self.has_gamma:
             gamma_cols = (1 + self.has_bias) * self.c_cols
             ops += [op(self.sb_rsrc, lambda h=h: gamma_cols + col(h)) for h in (0, 1)]
+        if self.has_gate:
+            gate_cols = (1 + self.has_bias) * self.c_cols
+            ops += [op(self.sb_rsrc, lambda h=h: gate_cols + col(h)) for h in (0, 1)]
         return ops
+
+    def _load_residual_rows(self, row0, i, col):
+        """The residual's 8 BF16 values at ``col`` of rows ``row0 + i * TILE + r``, r < 4."""
+        from aiter.ops.flydsl.kernels.tensor_shim import buf_copy_load
+
+        out = []
+        for r in range(4):
+            row = row0 + i * TILE + r
+            index = (row < self.c_rows).select(row * self.c_cols + col, fx.Int32(0))
+            out.append(buf_copy_load(self.res_view, index, fx.BFloat16, 8))
+        return out
 
     def _store_bf16x8(self, values, c_index):
         fx.memref_store_vec(values, self.reg_bf16_8)
@@ -639,7 +667,19 @@ class StoreCInt8Rows(StoreC):
             signs = _butterfly_signs(self.lane_id)
         peaks = [fx.Float32(0.0) for _ in range(8)]
         rope = prep and self.spec.rope != "none"
+        gates = None
+        pending = None
+        if const_expr(self.has_gate):
+            gate_lo, gate_hi = (Vec(s) for s in scales[self.gate_index : self.gate_index + 2])
+            gates = [gate_lo[j] for j in range(4)] + [gate_hi[j] for j in range(4)]
+            pending = self._load_residual_rows(row0, 0, col)
         for i in range_constexpr(WAVE_TILES):
+            res_rows = None
+            if const_expr(self.has_gate):
+                # The next tile-row's residual loads go out before this one's math.
+                res_rows = pending
+                if const_expr(i + 1 < WAVE_TILES):
+                    pending = self._load_residual_rows(row0, i + 1, col)
             tile_freqs = [None] * 4
             if const_expr(rope):
                 # One wait for the tile's four rows rather than one per row.
@@ -669,6 +709,12 @@ class StoreCInt8Rows(StoreC):
 
                     scaled = Vec.from_elements(gelu_tanh([scaled[k] for k in range(8)]), fx.Float32)
                 scaled = scaled.to(fx.BFloat16)
+                if const_expr(self.has_gate):
+                    y = scaled.to(fx.Float32)
+                    res = res_rows[r].to(fx.Float32)
+                    scaled = Vec.from_elements(
+                        [res[k] + y[k] * gates[k] for k in range(8)], fx.Float32
+                    ).to(fx.BFloat16)
                 if const_expr(self.a_out is not None):
                     stored = scaled.to(fx.Float32)
                     self.a_out.store_row([stored[k] for k in range(8)], row, col)
