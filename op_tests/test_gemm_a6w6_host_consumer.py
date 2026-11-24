@@ -285,3 +285,48 @@ def test_residual_gate(shape, consumer):
     ulps = (c.view(torch.int16).int() - want.view(torch.int16).int()).abs()
     assert int(ulps.max()) <= 1, f"off by up to {int(ulps.max())} BF16 ULPs"
     assert float((ulps > 0).float().mean()) < 1e-3, f"{float((ulps > 0).float().mean()):.2e} of the outputs differ"
+
+
+@pytest.mark.parametrize("shape", [(1000, 1024, 5120), (9472, 13824, 5120), (9472, 5120, 13824)])
+@torch.no_grad()
+def test_prefetch_next_matches(shape):
+    """``prefetch_next`` (the next block's first K tiles load under this block's epilogue) gives
+    the same bits for the plain, GELU + MXFP6-A and gated-residual builds."""
+    import flydsl.expr as fx
+
+    from aiter.ops.flydsl.kernels.gemm_a6w6_4wave_host import compile_a6w6_host_4w
+    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
+    m, n, k = shape
+    cu = get_cu_num()
+    x, b, b_scale = _operands(m, n, k, seed=3 * m + n)
+    a, a_scale = aiter.quant_mxfp6_gemm(x)
+    bias = torch.randn(n, device="cuda") * 0.1
+    gate = torch.randn(n, device="cuda") * 0.5
+    res = (torch.randn(m, n, device="cuda") * 3).to(torch.bfloat16)
+    dummy = torch.zeros(1, device="cuda")
+    st = fx.Stream(torch.cuda.current_stream())
+    ref_a, ref_s = aiter.quant_mxfp6_gemm(torch.zeros(m, n, dtype=torch.bfloat16, device="cuda"))
+
+    def run(**kw):
+        out = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device="cuda")
+        pa, ps = torch.zeros_like(ref_a), torch.zeros_like(ref_s)
+        cols = torch.cat([torch.ones(n, device="cuda"), bias.float()])
+        extra = ()
+        if kw.get("out_a"):
+            extra = (pa.data_ptr(), ps.data_ptr())
+        if kw.get("residual_gate"):
+            cols = torch.cat([cols, gate.float()])
+            extra = (res.data_ptr(),)
+        _run_compiled(
+            compile_a6w6_host_4w(K=k, num_cu=cu, bias=True, **kw), a.view(-1), b.view(-1), out.view(-1),
+            a_scale.view(-1), b_scale.view(-1), cols, dummy, dummy, dummy, *extra, m, n, st,
+        )
+        torch.cuda.synchronize()
+        return out, pa, ps
+
+    for kw in (dict(), dict(out_a=True, gelu=True), dict(residual_gate=True)):
+        base = run(**kw)
+        pf = run(prefetch_next=True, **kw)
+        assert torch.equal(base[0].view(torch.int16), pf[0].view(torch.int16)), f"C differs with prefetch_next {kw}"
+        assert torch.equal(base[1], pf[1]) and torch.equal(base[2], pf[2]), f"A differs with prefetch_next {kw}"

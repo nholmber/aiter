@@ -137,6 +137,7 @@ def compile_a6w6_host_4w(
     load_nops: bool | None = None,
     residual_gate: bool = False,
     k_wait_all: bool = False,
+    prefetch_next: bool = False,
 ):
     """``K`` is the padded contraction dimension, a positive multiple of 128.
 
@@ -184,6 +185,8 @@ def compile_a6w6_host_4w(
         # GEMMs, MI355X). Checked by scanning the ISA of the plain, out_a, gelu, out_c=False
         # and k_wait builds for VALU writes within 5 instructions of an A/B load.
         load_nops = roles > 1 or prep is not None or hooks is not None
+    if prefetch_next and (roles > 1 or not num_cu):
+        raise ValueError("prefetch_next is for one projection on a persistent grid")
     if k_wait_all and not k_wait:
         raise ValueError("k_wait_all needs k_wait")
     if residual_gate and (out_a or roles > 1 or prep is not None):
@@ -264,6 +267,7 @@ def compile_a6w6_host_4w(
         + ("" if load_nops else "_nn")
         + ("_resgate" if residual_gate else "")
         + ("_kwall" if k_wait_all else "")
+        + ("_pf" if prefetch_next else "")
         + (f"_kw{k_wait}f" if k_wait else "")
         + ("_fb" if FIRST_BLOCK else "")
         + ("_th" if tile_hook is not None else "")
@@ -397,16 +401,14 @@ def compile_a6w6_host_4w(
                 block_end = m_blocks * (role_cols // BLOCK_N)
             else:
                 block_end = m_blocks * n_blocks
-            for block, bstate in range(block0, block_end, grid, init=[fx.Int32(0)]):
-                block = fx.Int32(block)
+            def block_loads(block, role=role):
+                """The A, B and scale loads of ``block``: ``tile_vmem(t, stage)``."""
                 block_m, block_n = block_coords(block, role)
                 if const_expr(a_tile_strides is not None):
                     a_row = fx.Int32(block_m) * a_tile_strides[0]
                 else:
                     a_row = fx.Int32(block_m) * NK_PAD
                 b_row = fx.Int32(block_n) * NK_PAD
-                # The host's SGPR pressure (hook arguments, epilogue buffers) makes LLVM
-                # spill SGPRs, so the asm loads take the hazard wait states.
                 g2s = (
                     G2SOperand(
                         A,
@@ -439,8 +441,6 @@ def compile_a6w6_host_4w(
                     True,  # scale loads keep their nops: see load_nops
                     t_bytes=(a_offset(SCALE_TILE_BYTES), SCALE_TILE_BYTES),
                 )
-                row_base = fx.Int32(block_m) * BLOCK_M + wave_m * WAVE_ROWS
-                col_base = fx.Int32(block_n) * BLOCK_N + wave_n * WAVE_ROWS
 
                 def tile_vmem(t, stage, g2s=g2s, g2s_scales=g2s_scales, block=block, block0=block0):
                     ops = (
@@ -452,6 +452,15 @@ def compile_a6w6_host_4w(
                         # Consumer: K tile t's A slice must have landed before its loads.
                         ops = [lambda t=t: wait_slice(t, block, block0)] + ops
                     return ops
+
+                return tile_vmem
+
+            for block, bstate in range(block0, block_end, grid, init=[fx.Int32(0)]):
+                block = fx.Int32(block)
+                block_m, block_n = block_coords(block, role)
+                row_base = fx.Int32(block_m) * BLOCK_M + wave_m * WAVE_ROWS
+                col_base = fx.Int32(block_n) * BLOCK_N + wave_n * WAVE_ROWS
+                tile_vmem = block_loads(block)
 
                 def k_tile(
                     accs,
@@ -525,10 +534,17 @@ def compile_a6w6_host_4w(
                     fx.rocdl.sched_barrier(0)
                     return values
 
-                # Prologue: tiles 0, 1 and 2 in flight; wait for tile 0 and read it.
-                for t in range_constexpr(STAGES):
-                    for op in tile_vmem(t, t):
-                        op()
+                # Prologue: tiles 0, 1 and 2 in flight; wait for tile 0 and read it. With
+                # prefetch_next, a later block's prologue went out under the last epilogue.
+                if const_expr(prefetch_next):
+                    if block == block0:
+                        for t in range_constexpr(STAGES):
+                            for op in tile_vmem(t, t):
+                                op()
+                else:
+                    for t in range_constexpr(STAGES):
+                        for op in tile_vmem(t, t):
+                            op()
                 fx.rocdl.s_waitcnt(vmcnt=(STAGES - 1) * TILE_VMEM)
                 fx.rocdl.s_barrier()
                 scales = read_scales(0)
@@ -566,6 +582,16 @@ def compile_a6w6_host_4w(
                 # The epilogue's loads are asm, so LLVM does not wait for them; this
                 # also drains the guard-tile loads below three K tiles.
                 fx.rocdl.s_waitcnt(vmcnt=0)
+                if const_expr(prefetch_next):
+                    # Every wave is done with LDS: the next block's first three K tiles load
+                    # into the stages while this block's epilogue runs.
+                    fx.barrier()
+                    next_block = block + grid
+                    if next_block < block_end:
+                        next_vmem = block_loads(next_block)
+                        for t in range_constexpr(STAGES):
+                            for op in next_vmem(t, t):
+                                op()
                 col_max = None
                 if const_expr(col_amax_offset is not None and role == roles - 1):
                     col_max = aux + col_amax_offset
