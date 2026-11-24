@@ -87,7 +87,7 @@ class StoreAMxfp6:
     def store_row(self, values, row, col):
         """``values``: this lane's 8 FP32 outputs (already rounded to BF16) of ``row`` at
         columns ``col .. col + 7``; every lane of the wave calls it."""
-        v = self._hadamard32(values)
+        v = self._hadamard32([fx.Float32(x) for x in values])
         amax = fx.Float32(0.0)
         for x in v:
             amax = amax.maximumf(x.maximumf(-x))
