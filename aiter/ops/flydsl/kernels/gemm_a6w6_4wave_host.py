@@ -139,6 +139,7 @@ def compile_a6w6_host_4w(
     k_wait_all: bool = False,
     prefetch_next: bool = False,
     gate_ones: bool = False,
+    a_self_delta: bool = False,
 ):
     """``K`` is the padded contraction dimension, a positive multiple of 128.
 
@@ -188,6 +189,8 @@ def compile_a6w6_host_4w(
         load_nops = roles > 1 or prep is not None or hooks is not None
     if prefetch_next and (roles > 1 or not num_cu):
         raise ValueError("prefetch_next is for one projection on a persistent grid")
+    if a_self_delta and (not k_wait or out_a):
+        raise ValueError("a_self_delta is for the consumer (k_wait), without out_a")
     if k_wait_all and not k_wait:
         raise ValueError("k_wait_all needs k_wait")
     if residual_gate and (out_a or roles > 1 or prep is not None):
@@ -232,16 +235,22 @@ def compile_a6w6_host_4w(
     if K % (BLOCK_K * K1):
         raise ValueError(f"K {K} is not a whole number of {K1}-tile slices")
 
-    def a_offset(unit):
-        """Byte offset of K tile t of A (and of its scales, with the scale tile's bytes)."""
-        if K1 == 1:
+    def a_offset(unit, self_delta=None, me=None):
+        """Byte offset of K tile t of A (and of its scales, with the scale tile's bytes).
+        ``self_delta`` (a_self_delta): slice ``me`` reads ``self_delta`` bytes away (this rank's
+        own slice in place, at the same layout in another buffer)."""
+        if K1 == 1 and self_delta is None:
             return A_T_TILES * unit
 
         def offset(t):
-            if isinstance(t, int):
+            if isinstance(t, int) and self_delta is None:
                 return ((t // K1) * A_T_TILES + t % K1) * unit
             t = fx.Int32(t)
-            return ((t // fx.Int32(K1)) * fx.Int32(A_T_TILES) + t % fx.Int32(K1)) * fx.Int32(unit)
+            off = ((t // fx.Int32(K1)) * fx.Int32(A_T_TILES) + t % fx.Int32(K1)) * fx.Int32(unit)
+            if self_delta is None:
+                return off
+            own = (t // fx.Int32(K1)) == fx.Int32(me)
+            return fx.Int64(off) + own.select(fx.Int64(self_delta), fx.Int64(0))
 
         return offset
     LOADING = K_TILES - STAGES
@@ -268,6 +277,7 @@ def compile_a6w6_host_4w(
         + ("" if load_nops else "_nn")
         + ("_resgate" if residual_gate else "")
         + ("_g1" if gate_ones else "")
+        + ("_self" if a_self_delta else "")
         + ("_kwall" if k_wait_all else "")
         + ("_pf" if prefetch_next else "")
         + (f"_kw{k_wait}f" if k_wait else "")
@@ -421,7 +431,7 @@ def compile_a6w6_host_4w(
                         a_row * TILE_BYTES,
                         lane_id,
                         load_nops,
-                        t_bytes=a_offset(TILE_BYTES),
+                        t_bytes=a_offset(TILE_BYTES, h0 if a_self_delta else None, h3),
                     ),
                     G2SOperand(
                         B,
@@ -442,7 +452,7 @@ def compile_a6w6_host_4w(
                     b_row,
                     lane_id,
                     True,  # scale loads keep their nops: see load_nops
-                    t_bytes=(a_offset(SCALE_TILE_BYTES), SCALE_TILE_BYTES),
+                    t_bytes=(a_offset(SCALE_TILE_BYTES, h0 if a_self_delta else None, h3), SCALE_TILE_BYTES),
                 )
 
                 def tile_vmem(t, stage, g2s=g2s, g2s_scales=g2s_scales, block=block, block0=block0):
@@ -861,6 +871,63 @@ def compile_a6w6_host_4w(
             value_attrs=value_attrs,
         ).launch(grid=(num_cu, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
 
+    @flyc.jit
+    def launch_gemm_consumer_self(
+        A: fx.Tensor,
+        B: fx.Tensor,
+        C: fx.Tensor,
+        A_scale: fx.Tensor,
+        B_scale: fx.Tensor,
+        Columns: fx.Tensor,
+        Cos: fx.Tensor,
+        Sin: fx.Tensor,
+        Partials: fx.Tensor,
+        flags: fx.Int64,
+        target: fx.Int64,
+        me: fx.Int64,
+        self_delta: fx.Int64,
+        c_m: fx.Int32,
+        c_n: fx.Int32,
+        stream: fx.Stream,
+    ):
+        zero = fx.Int64(0)
+        kernel_gemm(
+            A, B, C, A_scale, B_scale, Columns, Cos, Sin, Partials, c_m, c_n,
+            zero, self_delta, zero, zero, me, flags, target,
+            value_attrs=value_attrs,
+        ).launch(grid=(num_cu, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
+
+    @flyc.jit
+    def launch_gemm_consumer_residual_self(
+        A: fx.Tensor,
+        B: fx.Tensor,
+        C: fx.Tensor,
+        A_scale: fx.Tensor,
+        B_scale: fx.Tensor,
+        Columns: fx.Tensor,
+        Cos: fx.Tensor,
+        Sin: fx.Tensor,
+        Partials: fx.Tensor,
+        flags: fx.Int64,
+        target: fx.Int64,
+        me: fx.Int64,
+        residual: fx.Int64,
+        gate: fx.Int64,
+        self_delta: fx.Int64,
+        c_m: fx.Int32,
+        c_n: fx.Int32,
+        stream: fx.Stream,
+    ):
+        zero = fx.Int64(0)
+        kernel_gemm(
+            A, B, C, A_scale, B_scale, Columns, Cos, Sin, Partials, c_m, c_n,
+            zero, self_delta, gate, residual, me, flags, target,
+            value_attrs=value_attrs,
+        ).launch(grid=(num_cu, 1, 1), block=(N_WAVES * 64, 1, 1), stream=stream)
+
+    if k_wait > 0 and a_self_delta:
+        launcher = launch_gemm_consumer_residual_self if residual_gate else launch_gemm_consumer_self
+        return set_slp_vectorize_once_used(launcher, False)
     if k_wait > 0:
         if residual_gate:
             return set_slp_vectorize_once_used(launch_gemm_consumer_residual, False)

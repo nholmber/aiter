@@ -340,3 +340,53 @@ def test_prefetch_next_matches(shape):
         pf = run(prefetch_next=True, **kw)
         assert torch.equal(base[0].view(torch.int16), pf[0].view(torch.int16)), f"C differs with prefetch_next {kw}"
         assert torch.equal(base[1], pf[1]) and torch.equal(base[2], pf[2]), f"A differs with prefetch_next {kw}"
+
+
+@pytest.mark.parametrize("gated", [False, True])
+@torch.no_grad()
+def test_consumer_reads_own_slice_in_place(gated):
+    """``a_self_delta``: the consumer reads slice ``me`` from another buffer of the same layout
+    (codes then scales), ``self_delta`` bytes away; the shared buffer's copy of it is never read."""
+    import flydsl.expr as fx
+
+    from aiter.ops.flydsl.kernels.gemm_a6w6_4wave import BLOCK_M, PADK
+    from aiter.ops.flydsl.kernels.gemm_a6w6_4wave_host import compile_a6w6_host_4w
+    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
+
+    m, n, k, k1, me = 9472, 5120, 5120, 5, 3
+    cu = get_cu_num()
+    x, b, b_scale = _operands(m, n, k, seed=11)
+    sa, sa_scale = _slices(x, k1)
+    strides = (k1 + PADK, (m // BLOCK_M) * (k1 + PADK))
+    shared = torch.cat([sa, sa_scale])  # codes then scales, as the post-attention buffer
+    local = shared.clone()
+    nb = sa.numel()
+    chunk, chunk_s = sa.numel() // W, sa_scale.numel() // W
+    shared[me * chunk : (me + 1) * chunk] = 0xFF  # garbage where this rank's own slice would be
+    shared[nb + me * chunk_s : nb + (me + 1) * chunk_s] = 0
+    delta = local.data_ptr() - shared.data_ptr()
+    bias = torch.randn(n, device="cuda") * 0.1
+    cols = torch.cat([torch.ones(n, device="cuda"), bias.float()])
+    gate = (torch.randn(n, device="cuda") * 0.5).float()
+    res = (torch.randn(m, n, device="cuda") * 3).to(torch.bfloat16)
+    flags = torch.full((W,), 7, dtype=torch.int32, device="cuda")
+    dummy = torch.zeros(1, device="cuda")
+    st = fx.Stream(torch.cuda.current_stream())
+
+    def run(a_buf, s_buf, self_delta):
+        kw = dict(K=k, num_cu=cu, bias=True, a_tile_strides=strides, a_slice_tiles=k1, k_wait=W, k_wait_all=True,
+                  residual_gate=gated)
+        if self_delta is not None:
+            kw["a_self_delta"] = True
+        out = torch.empty((m, n), dtype=torch.bfloat16, device="cuda")
+        extra = (res.data_ptr(), gate.data_ptr()) if gated else ()
+        if self_delta is not None:
+            extra = extra + (self_delta,)
+        _run_compiled(compile_a6w6_host_4w(**kw), a_buf, b.view(-1), out.view(-1), s_buf, b_scale.view(-1), cols,
+                      dummy, dummy, dummy, flags.data_ptr(), 7, me, *extra, m, n, st)
+        torch.cuda.synchronize()
+        return out
+
+    want = run(local[:nb], local[nb:], None)
+    got = run(shared[:nb], shared[nb:], delta)
+    assert torch.equal(got.view(torch.int16), want.view(torch.int16)), "own slice in place differs"
